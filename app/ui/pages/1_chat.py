@@ -183,16 +183,29 @@ def _progress_writer(status: Any):
 # ---- halaman ----
 
 log.info("Halaman Chat dimuat")
-st.title("💬 Chat")
 turns: list[dict[str, Any]] = st.session_state.setdefault("turns", [])
 
-# Tombol hapus dipasang di samping kolom input (CSS fixed); diisi di akhir skrip agar statusnya ikut jawaban terbaru.
+st.title("💬 Chat")
+
 st.markdown("""<style>
+:root { --clear-bottom: 4.1rem; --clear-right: 2.3rem; --clear-size: 2.5rem; }
+@media (min-width: 576px) { :root { --clear-right: 6.3rem; } }
+
+/* beri ruang di kanan tombol kirim untuk tombol hapus */
 [data-testid="stChatInputSubmitButton"] { margin-right: 3.2rem; }
-.st-key-clear_chat_box { position: fixed; bottom: 3.8rem; right: 2.3rem; width: auto; z-index: 1000; }
-.st-key-clear_chat_box button { width: 2.5rem; height: 2.5rem; min-height: 2.5rem; padding: 0; border: none;
-                                border-radius: 0.5rem; background: rgba(128, 128, 128, 0.25); font-size: 1.2rem; }
-@media (min-width: 576px) { .st-key-clear_chat_box { right: 6.3rem; } }
+
+.st-key-clear_chat_box { position: fixed; bottom: var(--clear-bottom); right: var(--clear-right);
+                         width: var(--clear-size); z-index: 1000; }
+.st-key-clear_chat_box button { width: var(--clear-size); height: var(--clear-size); min-height: var(--clear-size);
+                                padding: 0; border: none; border-radius: 0.5rem;
+                                background: rgba(128, 128, 128, 0.25); color: inherit;
+                                display: flex; align-items: center; justify-content: center;
+                                transition: background 0.15s ease, color 0.15s ease; }
+.st-key-clear_chat_box button:hover:not(:disabled) { background: rgba(255, 75, 75, 0.22); color: #ff4b4b; }
+.st-key-clear_chat_box button:disabled { opacity: 0.35; }
+/* sembunyikan teks label, sisakan ikon */
+.st-key-clear_chat_box button [data-testid="stMarkdownContainer"] { display: none; }
+.st-key-clear_chat_box button [data-testid="stIconMaterial"] { font-size: 1.35rem; margin: 0; }
 </style>""", unsafe_allow_html=True)
 clear_slot = st.container(key="clear_chat_box")
 
@@ -229,7 +242,13 @@ if prompt:
         render_turn(turn, f"h{len(turns) - 1}")
 
 with clear_slot:
-    if st.button("🗑️", key="clear_chat", help="Hapus percakapan (kosongkan riwayat chat)", disabled=not turns):
+    if st.button(
+        "Hapus chat",
+        key="clear_chat",
+        icon=":material/delete:",
+        help="Kosongkan riwayat percakapan",
+        disabled=not turns,
+    ):
         log.info("UI: percakapan dihapus (%d turn)", len(turns))
         turns.clear()
         st.rerun()
