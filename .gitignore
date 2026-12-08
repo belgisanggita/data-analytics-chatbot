@@ -1,0 +1,10 @@
+config/properties.env
+logs/
+*.db
+*.sqlite
+*.sqlite3
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/

@@ -1,0 +1,39 @@
+# LangChain
+langchain>=1.0
+langchain-core>=1.0
+langchain-openai>=1.0
+langchain-huggingface>=1.0
+langchain-qdrant>=1.0
+langchain-community>=0.4
+langchain-text-splitters>=1.0
+langgraph>=1.0
+
+# Embedding
+sentence-transformers>=3.0
+transformers>=4.40
+torch>=2.2
+
+# Infra
+qdrant-client>=1.12
+minio>=7.2
+cryptography>=42.0
+sqlalchemy>=2.0
+pymysql>=1.1
+
+# SQL validation
+sqlglot>=25.0
+
+# Ekstraksi & data
+pymupdf>=1.24
+python-docx>=1.1
+pandas>=2.2
+numpy>=1.26
+pyarrow>=15.0
+openpyxl>=3.1
+xlrd>=2.0
+
+# App
+streamlit>=1.40
+pydantic>=2.7
+python-dotenv>=1.0
+tzdata>=2024.1
