@@ -87,6 +87,14 @@ def _maybe_chart(columns: list[str], rows: list[list[Any]], key: str) -> None:
 
 
 def _render_sources(src: Sources, key: str) -> None:
+    charts: list[tuple[list, list, str]] = []
+    with st.expander("Sumber"):
+        _render_sources_body(src, key, charts)
+    for cols, rows, k in charts:
+        _maybe_chart(cols, rows, k)
+
+
+def _render_sources_body(src: Sources, key: str, charts: list) -> None:
     if src.docs:
         st.markdown("**Sumber dokumen**")
         for i, d in enumerate(src.docs):
@@ -101,12 +109,11 @@ def _render_sources(src: Sources, key: str) -> None:
         st.write(f"🗄️ **{s.source}.{', '.join(s.tables)}**" + (f" — {s.description}" if s.description else ""))
         if s.executed_at:
             st.caption(f"Data diambil {s.executed_at}")
-        with st.expander("Lihat query & hasil"):
-            st.code(s.sql, language="sql")
-            st.dataframe(pd.DataFrame(s.rows, columns=s.columns), hide_index=True)
-            if s.truncated:
-                st.caption(f"Menampilkan {len(s.rows)} dari {s.row_count} baris.")
-        _maybe_chart(s.columns, s.rows, f"{key}_{s.step_id}")
+        st.code(s.sql, language="sql")
+        st.dataframe(pd.DataFrame(s.rows, columns=s.columns), hide_index=True)
+        if s.truncated:
+            st.caption(f"Menampilkan {len(s.rows)} dari {s.row_count} baris.")
+        charts.append((s.columns, s.rows, f"{key}_{s.step_id}"))
     for d in src.data:
         for ds in d.datasets:
             st.write(f"📊 **{ds.name}**" + (f" — {ds.description}" if ds.description else ""))
@@ -115,15 +122,14 @@ def _render_sources(src: Sources, key: str) -> None:
                 c1.write(f"{f.name}" + (f" (diunggah {f.uploaded_at})" if f.uploaded_at else ""))
                 if f.url:
                     c2.link_button("Buka", f.url, key=f"{key}_{d.step_id}_{ds.name}_{j}")
-        with st.expander("Lihat kode & hasil"):
-            st.code(d.code, language="python")
-            r = d.result
-            if isinstance(r, dict) and "columns" in r and "rows" in r:
-                st.dataframe(pd.DataFrame(r["rows"], columns=r["columns"]), hide_index=True)
-            else:
-                st.json(r)
-        if isinstance(d.result, dict) and "columns" in d.result:
-            _maybe_chart(d.result["columns"], d.result["rows"], f"{key}_{d.step_id}")
+        st.code(d.code, language="python")
+        r = d.result
+        if isinstance(r, dict) and "columns" in r and "rows" in r:
+            st.dataframe(pd.DataFrame(r["rows"], columns=r["columns"]), hide_index=True)
+        else:
+            st.json(r)
+        if isinstance(r, dict) and "columns" in r:
+            charts.append((r["columns"], r["rows"], f"{key}_{d.step_id}"))
 
 
 def render_turn(turn: dict[str, Any], key: str) -> None:
