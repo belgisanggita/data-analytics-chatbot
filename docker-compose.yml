@@ -1,0 +1,42 @@
+services:
+  app:
+    build: .
+    image: data-analytics-chatbot
+    pull_policy: build       # `up -d` selalu build ulang kalau kode berubah
+    network_mode: host       # localhost = server ini (Qdrant, MinIO, MySQL); port ikut APP_PORT
+    volumes:
+      - /opt/generative/config/properties.env:/opt/generative/config/properties.env:ro
+      - /opt/generative/logs:/opt/generative/logs          # data_analytics.log
+      - /opt/generative/data:/opt/generative/data          # SQLite (SQLITE_PATH=./data/app.db)
+      - hf_cache:/root/.cache/huggingface                  # model embedding, diunduh sekali
+    depends_on:
+      - qdrant
+      - minio
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant
+    ports:
+      - "127.0.0.1:6333:6333"   # dashboard, hanya dari server ini
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio
+    env_file: /opt/generative/config/properties.env        # akun MinIO diambil dari sini
+    entrypoint:
+      - /bin/sh
+      - -c
+      - MINIO_ROOT_USER="$$MINIO_ACCESS_KEY" MINIO_ROOT_PASSWORD="$$MINIO_SECRET_KEY" exec minio server /data --console-address ":9001"
+    ports:
+      - "9000:9000"          # harus terbuka: browser membuka presigned URL
+      - "9001:9001"          # console
+    volumes:
+      - minio_data:/data
+    restart: unless-stopped
+
+volumes:
+  hf_cache:
+  qdrant_data:
+  minio_data:
