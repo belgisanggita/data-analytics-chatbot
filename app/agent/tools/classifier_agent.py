@@ -107,7 +107,7 @@ def classify(user_message: str, turns: list[dict[str, Any]]) -> Classification:
         "user_message": user_message,
     }
     try:
-        out = invoke_structured(CLASSIFIER_PROMPT, variables, ClassifierOutput)
+        out = invoke_structured(CLASSIFIER_PROMPT, variables, ClassifierOutput, effort="low")
     except StructuredOutputError:
         log.warning("Classifier gagal; fallback ke intent/new")
         return _fallback(user_message)

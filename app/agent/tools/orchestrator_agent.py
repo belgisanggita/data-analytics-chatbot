@@ -1,8 +1,5 @@
 """Orchestrator: PLAN (structured output) + loop tool-calling (create_agent). TIDAK menulis jawaban -> chat §5-§8.
 
-Dua panggilan terpisah karena structured output dan tool calling tidak boleh digabung dalam satu request (GPT-OSS di
-Groq): (1) PLAN tanpa tool, (2) loop dengan tool. Status loop ditentukan APP: tidak ada tool call lagi -> "done";
-mencoba memanggil tool melebihi MAX_ORCH_STEPS -> "step_limit".
 """
 from __future__ import annotations
 
@@ -11,6 +8,7 @@ import time
 from typing import Any, Callable, Literal
 
 from langchain.agents import create_agent
+from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 from langgraph.errors import GraphRecursionError
 from pydantic import BaseModel
@@ -19,16 +17,19 @@ from app.agent.tools.data_agent import run_data_agent
 from app.agent.tools.search_docs_tool import search_docs
 from app.agent.tools.sql_agent import run_sql_agent
 from app.index import qdrant_index as qi
-from app.llm.chat_llm import get_tool_llm, invoke_structured
-from app.prompts.orchestrator_prompt import LOOP_PROMPT, PLAN_PROMPT
+from app.llm.chat_llm import LLMRateLimitError, describe_error, get_tool_llm, invoke_structured, rate_limit_guard
+from app.prompts.orchestrator_prompt import LOOP_PROMPT, MISSING_SOURCES_NUDGE, PLAN_PROMPT
 from app.utils.chunker import ntok
 from app.utils.logger import get_logger
+from app.utils.token_usage import track_agent
 
 log = get_logger("orchestrator")
 
 MAX_ORCH_STEPS = 8
 INVENTORY_MAX_TOKENS = 6000
 INVENTORY_KIND_QUOTA = 5
+LOOP_MAX_ROWS = 10          # baris hasil tool yang dikirim kembali ke LLM loop (Answer Agent tetap menerima lengkap)
+LOOP_PASSAGE_CHARS = 600    # panjang teks passage dokumen yang dikirim kembali ke LLM loop
 _INVENTORY_KINDS = ("sql_table", "file_dataset", "document", "glossary")
 _RECURSION_LIMIT = MAX_ORCH_STEPS * 2 + 12
 
@@ -58,10 +59,10 @@ def format_inventory(inv: Inventory) -> str:
     data: list[str] = []
     for p in sorted(inv.sql_tables, key=lambda x: (x["source_name"], x["table_name"])):
         cols = ", ".join(c["name"] for c in p["columns"] if not c.get("sensitive"))
-        data.append(f"[sql_table] {p['source_name']}.{p['table_name']}\n  Deskripsi: {p['description']}\n  Kolom: {cols}")
+        data.append(f"[tabel SQL] {p['source_name']}.{p['table_name']}\n  Deskripsi: {p['description']}\n  Kolom: {cols}")
     for p in sorted(inv.file_datasets, key=lambda x: x["dataset_name"]):
         cols = ", ".join(c["name"] for c in p["columns"] if not c.get("sensitive"))
-        data.append(f"[file_dataset] uploads.{p['dataset_name']}\n  Deskripsi: {p['description']}\n  Kolom: {cols}")
+        data.append(f"[dataset CSV/Excel] {p['dataset_name']}\n  Deskripsi: {p['description']}\n  Kolom: {cols}")
     docs = [f"[document] {p['doc_title']} ({p['doc_category']}, {p['division']})\n  Deskripsi: {p['description']}"
             for p in sorted(inv.documents, key=lambda x: x["doc_title"].lower())]
     gloss = [f"- {g['term']}: {g['definition']}" for g in sorted(inv.glossary, key=lambda x: x["term"].lower())]
@@ -80,6 +81,13 @@ def select_inventory(inv: Inventory, topic: str) -> Inventory:
     return _assemble({k: [h.payload for h in hits] for k, hits in groups.items()})
 
 
+def source_catalog(inv: Inventory) -> dict[str, str]:
+    """Nama sumber persis seperti di inventaris -> kind katalog (sql_table | file_dataset)."""
+    cat = {f"{p['source_name']}.{p['table_name']}": "sql_table" for p in inv.sql_tables}
+    cat.update({p["dataset_name"]: "file_dataset" for p in inv.file_datasets})
+    return cat
+
+
 def glossary_text(inv: Inventory) -> str:
     return "\n".join(f"- {g['term']}: {g['definition']}" for g in inv.glossary)
 
@@ -93,7 +101,7 @@ class Plan(BaseModel):
     doc_candidates: list[str] = []
     order: Literal["sequential", "parallel"] = "sequential"
     steps: list[str]
-    reason: str
+    reason: str = ""        # model sering melewatkannya; tidak boleh menggagalkan plan
 
 
 class OrchestratorResult(BaseModel):
@@ -104,12 +112,34 @@ class OrchestratorResult(BaseModel):
 
 # ---- loop ----
 
+def compact_for_loop(res: dict[str, Any]) -> dict[str, Any]:
+    """Versi ringkas hasil tool untuk dikembalikan ke LLM loop (konteks loop dikirim ulang di tiap putaran).
+
+    Hasil lengkap tetap di ctx.results untuk Answer Agent; yang dipotong: kode, baris > LOOP_MAX_ROWS, teks passage.
+    """
+    def cap(t: Any) -> Any:
+        if isinstance(t, dict) and isinstance(t.get("rows"), list) and len(t["rows"]) > LOOP_MAX_ROWS:
+            return {**t, "rows": t["rows"][:LOOP_MAX_ROWS],
+                    "summary": f"Menampilkan {LOOP_MAX_ROWS} dari {t.get('row_count', len(t['rows']))} baris."}
+        return t
+
+    out = cap({k: v for k, v in res.items() if k not in ("code", "executed_at")})
+    if isinstance(out.get("result"), dict):
+        out["result"] = cap(out["result"])
+    if out.get("passages"):
+        out["passages"] = [{**p, "text": p["text"][:LOOP_PASSAGE_CHARS] + ("…" if len(p["text"]) > LOOP_PASSAGE_CHARS else "")}
+                           for p in out["passages"]]
+    return out
+
+
 class _Ctx:
-    def __init__(self, glossary: str, on_event: EventCallback | None) -> None:
+    def __init__(self, glossary: str, on_event: EventCallback | None, catalog: dict[str, str] | None = None) -> None:
         self.glossary = glossary
+        self.catalog = catalog or {}
         self.on_event = on_event
         self.step_count = 0
         self.limit_hit = False
+        self.rate_limited = False
         self.results: list[dict[str, Any]] = []
 
     def emit(self, **event: Any) -> None:
@@ -131,27 +161,59 @@ class _Ctx:
         started = time.perf_counter()
         try:
             res = fn(step_id)
+        except LLMRateLimitError:
+            self.rate_limited = True        # alur dihentikan oleh run_orchestrator (tanpa Answer Agent)
+            raise
         except Exception as e:
             log.warning("Tool %s gagal: %s", name, type(e).__name__, exc_info=True)
-            res = {"step_id": step_id, "type": {"sql_agent": "sql", "data_agent": "data", "search_docs": "doc"}[name],
+            res = {"step_id": step_id, "type": {"query_data": "data", "search_docs": "doc"}[name],
                    "status": "error", "error": f"{name} gagal ({type(e).__name__})"}
         self.results.append(res)
         log.info("Tool selesai: %s %s status=%s (%.1f detik)", step_id, name,
                  res.get("status") or ("found" if res.get("found") else "tidak ditemukan"), time.perf_counter() - started)
         self.emit(event="tool_end", step_id=step_id, tool=name, label=label, result=res)
-        return json.dumps(res, ensure_ascii=False, default=str)
+        return json.dumps(compact_for_loop(res), ensure_ascii=False, default=str)
+
+
+def route_query(sources: list[str], catalog: dict[str, str]) -> tuple[str | None, list[str], str | None]:
+    """Arahkan berdasarkan kind di katalog. Return (kind, nama_sumber, error)."""
+    names = [x.strip() for x in sources if x and x.strip()]
+    if not names:
+        return None, [], "sources kosong. Isi dengan nama persis dari item [tabel SQL] atau [dataset CSV/Excel]."
+    kinds: dict[str, str] = {}
+    resolved: list[str] = []
+    unknown: list[str] = []
+    for n in names:
+        key = n if n in catalog else n.removeprefix("uploads.")     # toleransi awalan "uploads."
+        if key in catalog:
+            kinds[key] = catalog[key]
+            resolved.append(key)
+        else:
+            unknown.append(n)
+    if unknown:
+        return None, [], ("Sumber tidak ada di katalog: " + ", ".join(unknown)
+                          + ". Pakai nama persis dari item [tabel SQL] atau [dataset CSV/Excel].")
+    if len(set(kinds.values())) > 1:
+        sql = [k for k, v in kinds.items() if v == "sql_table"]
+        files = [k for k, v in kinds.items() if v == "file_dataset"]
+        return None, [], ("sources mencampur tabel SQL dan dataset CSV/Excel. Pisahkan menjadi dua panggilan query_data: "
+                          f"satu untuk tabel SQL ({', '.join(sql)}) dan satu untuk dataset ({', '.join(files)}).")
+    return next(iter(kinds.values())), resolved, None
 
 
 def _build_tools(ctx: _Ctx) -> list[Any]:
     @tool
-    def sql_agent(task: str, tables: list[str]) -> str:
-        """Jalankan SQL Agent. task: instruksi spesifik. tables: daftar 'source.table' dari DATA TERSEDIA (satu source saja)."""
-        return ctx.call("sql_agent", task, lambda sid: run_sql_agent(task, tables, sid, ctx.glossary))
-
-    @tool
-    def data_agent(task: str, datasets: list[str]) -> str:
-        """Jalankan Data Agent (pandas) untuk dataset CSV/Excel. task: instruksi spesifik. datasets: daftar nama dataset."""
-        return ctx.call("data_agent", task, lambda sid: run_data_agent(task, datasets, sid, ctx.glossary))
+    def query_data(task: str, sources: list[str]) -> str:
+        """Ambil / hitung data dari tabel SQL atau dataset CSV/Excel. task: instruksi spesifik dalam bahasa alami.
+        sources: nama persis dari item [tabel SQL] (source.table) atau [dataset CSV/Excel]; satu panggilan hanya
+        boleh satu jenis sumber."""
+        kind, names, error = route_query(sources, ctx.catalog)
+        if error:      # kesalahan pemanggilan: dikembalikan ke LLM tanpa memakai langkah
+            log.info("query_data ditolak: %s", error)
+            return json.dumps({"status": "error", "error": error}, ensure_ascii=False)
+        if kind == "sql_table":
+            return ctx.call("query_data", task, lambda sid: run_sql_agent(task, names, sid, ctx.glossary))
+        return ctx.call("query_data", task, lambda sid: run_data_agent(task, names, sid, ctx.glossary))
 
     @tool("search_docs")
     def search_docs_tool(query: str, doc_ids: list[str] | None = None, division: str | None = None,
@@ -159,12 +221,26 @@ def _build_tools(ctx: _Ctx) -> list[Any]:
         """Cari di dokumen. query: kalimat pencarian yang dibentuk dari temuan. doc_ids (opsional): judul dokumen persis dari DOKUMEN TERSEDIA."""
         return ctx.call("search_docs", query, lambda sid: search_docs(query, sid, doc_ids, division, doc_category))
 
-    return [sql_agent, data_agent, search_docs_tool]
+    return [query_data, search_docs_tool]
+
+
+def missing_sources(plan: Plan, results: list[dict[str, Any]]) -> list[str]:
+    """Sumber data di PLAN yang belum pernah dipanggil dengan status ok."""
+    done: set[str] = set()
+    for r in results:
+        if r.get("status") != "ok":
+            continue
+        if r.get("type") == "sql":
+            done |= {f"{r.get('source')}.{t}" for t in r.get("tables", [])}
+        elif r.get("type") == "data":
+            done |= set(r.get("datasets", []))
+    wanted = dict.fromkeys(s.strip().removeprefix("uploads.") for s in plan.data_sources)
+    return [s for s in wanted if s not in done]
 
 
 def make_plan(topic: str, today: str, inventory_text: str, history_block: str) -> Plan:
     return invoke_structured(PLAN_PROMPT, {"today": today, "inventory": inventory_text,
-                                           "history": history_block, "topic": topic}, Plan)
+                                           "history": history_block, "topic": topic}, Plan, effort="medium")
 
 
 def run_orchestrator(topic: str, today: str, inventory: Inventory, history_block: str = "",
@@ -177,21 +253,31 @@ def run_orchestrator(topic: str, today: str, inventory: Inventory, history_block
     if on_event:
         on_event({"event": "plan", "plan": plan.model_dump()})
 
-    ctx = _Ctx(glossary_text(inv), on_event)
-    agent = create_agent(get_tool_llm(), _build_tools(ctx))
+    ctx = _Ctx(glossary_text(inv), on_event, source_catalog(inv))
+    agent = create_agent(get_tool_llm("medium"), _build_tools(ctx))
     messages = LOOP_PROMPT.format_messages(today=today, inventory=inv_text, history=history_block, topic=topic,
                                            plan=plan.model_dump_json(indent=2))
     status: Literal["done", "step_limit"] = "done"
     try:
-        agent.invoke({"messages": messages}, config={"recursion_limit": _RECURSION_LIMIT})
+        with track_agent("orchestrator_loop"), rate_limit_guard():
+            out = agent.invoke({"messages": messages}, config={"recursion_limit": _RECURSION_LIMIT})
+            missing = missing_sources(plan, ctx.results)
+            if missing and ctx.step_count < MAX_ORCH_STEPS:     # satu dorongan per pertanyaan
+                log.info("Orchestrator 'selesai' tetapi sumber rencana belum dipanggil: %s; mengirim dorongan", missing)
+                nudge = HumanMessage(MISSING_SOURCES_NUDGE.format(sources=", ".join(missing)))
+                agent.invoke({"messages": [*out["messages"], nudge]}, config={"recursion_limit": _RECURSION_LIMIT})
     except GraphRecursionError:
         status = "step_limit"
         log.warning("Orchestrator mencapai batas rekursi")
+    except LLMRateLimitError:
+        raise
     except Exception as e:
         if not ctx.results:
             raise
         status = "step_limit"       # jawab dengan hasil yang sudah terkumpul
-        log.warning("Loop orchestrator berhenti karena error (%s); memakai hasil yang ada", type(e).__name__)
+        log.warning("Loop orchestrator berhenti karena error (%s); memakai hasil yang ada", describe_error(e))
+    if ctx.rate_limited:
+        raise LLMRateLimitError("Batas pemakaian model tercapai")
     if ctx.limit_hit:
         status = "step_limit"
     return OrchestratorResult(plan=plan, results=ctx.results, status=status)

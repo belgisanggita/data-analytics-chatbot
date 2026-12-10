@@ -6,7 +6,7 @@ import re
 
 from pydantic import BaseModel
 
-from app.llm.chat_llm import StructuredOutputError, invoke_structured
+from app.llm.chat_llm import LLMRateLimitError, StructuredOutputError, invoke_structured
 from app.llm.embedding import get_tokenizer
 from app.prompts.description_prompt import DOCUMENT_DRAFT_PROMPT, TABLE_DRAFT_PROMPT
 from app.utils.logger import get_logger
@@ -65,7 +65,7 @@ def draft_table(kind_label: str, name: str, columns: list[ColumnProfile], sample
     }
     try:
         return invoke_structured(TABLE_DRAFT_PROMPT, variables, TableDraft)
-    except StructuredOutputError:
+    except (StructuredOutputError, LLMRateLimitError):
         log.warning("Draf deskripsi gagal untuk %s", name)
         return None
 
@@ -88,7 +88,7 @@ def draft_document(doc_title: str, file_name: str, doc_category: str, headings: 
     }
     try:
         return invoke_structured(DOCUMENT_DRAFT_PROMPT, variables, DocumentDraft)
-    except StructuredOutputError:
+    except (StructuredOutputError, LLMRateLimitError):
         log.warning("Draf deskripsi dokumen gagal: %s", file_name)
         return None
 
