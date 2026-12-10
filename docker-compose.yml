@@ -3,8 +3,7 @@ services:
     build: .
     image: data-analytics-chatbot
     pull_policy: build       # `up -d` selalu build ulang kalau kode berubah
-    ports:
-      - "8000:8000"          # samakan dengan APP_PORT
+    network_mode: host       # localhost = server ini (Qdrant, MinIO, MySQL); port ikut APP_PORT
     volumes:
       - /opt/generative/config/properties.env:/opt/generative/config/properties.env:ro
       - /opt/generative/logs:/opt/generative/logs          # data_analytics.log

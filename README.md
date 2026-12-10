@@ -78,19 +78,23 @@ orchestrator.
 
 ## Getting started
 
-The compose file expects the project to live in `/opt/generative`.
+The compose file reads configuration, logs and data from `/opt/generative`.
 
 ```bash
+mkdir -p /opt/generative/config
 cd /opt/generative
-mkdir -p config logs data
-cp config/properties.env.example config/properties.env
+git clone https://github.com/belgisanggita/data-analytics-chatbot.git
+cp data-analytics-chatbot/config/properties.env.example config/properties.env
 nano config/properties.env        # see Configuration
 
-docker compose --env-file config/properties.env up -d --build
+cd data-analytics-chatbot
+docker compose up -d
 ```
 
-`config/properties.env` must exist **before** `up`, otherwise Docker creates a
-directory with that name.
+`/opt/generative/config/properties.env` must exist **before** `up`.
+
+The app uses host networking. With Docker Desktop, first turn on
+*Settings → Resources → Network → Enable host networking*.
 
 Open `http://<server-ip>:8000`, then:
 
@@ -109,7 +113,7 @@ Restart the app after changing it.
 | Key | Required | Value for Docker |
 |---|---|---|
 | `APP_NAME`, `APP_VERSION`, `API_PREFIX` | no | free text |
-| `APP_PORT` | no | `8000` (must match `ports` in the compose file) |
+| `APP_PORT` | no | `8000`, the port the app listens on |
 | `DEBUG` | no | `false` |
 | `MODEL_API_KEY` | yes | LLM API key |
 | `MODEL_BASE_URL` | yes | OpenAI-compatible base URL |
@@ -117,10 +121,10 @@ Restart the app after changing it.
 | `EMBEDDING_MODEL` | yes | `intfloat/multilingual-e5-base` |
 | `EMBEDDING_PASSAGE_PREFIX` | yes | `"passage: "` (quoted, trailing space) |
 | `EMBEDDING_QUERY_PREFIX` | yes | `"query: "` (quoted, trailing space) |
-| `QDRANT_URL` | yes | `http://qdrant:6333` |
+| `QDRANT_URL` | yes | `http://localhost:6333` |
 | `QDRANT_API_KEY` | no | empty for the bundled Qdrant |
 | `QDRANT_COLLECTION` | yes | `data-analytics` |
-| `MINIO_ENDPOINT` | yes | `<server-ip>:9000`, without `http://` |
+| `MINIO_ENDPOINT` | yes | `localhost:9000` or `<server-ip>:9000` (see below), without `http://` |
 | `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` | yes | your choice (secret: at least 8 characters); also used to create the bundled MinIO account |
 | `MINIO_SECURE` | no | `false`, or `true` behind HTTPS |
 | `MINIO_BUCKET_DATASETS` | yes | `datasets` |
@@ -132,8 +136,9 @@ Restart the app after changing it.
 | `LOG_PATH` | yes | `./logs/data_analytics.log` |
 
 `MINIO_ENDPOINT` must be an address that **both the app and the browser** can
-reach, because source files are opened through presigned URLs. Do not use
-`minio:9000`.
+reach, because source files are opened through presigned URLs. `localhost:9000`
+works only when the browser runs on the server itself; for access from other
+computers use `<server-ip>:9000`.
 
 Generate `FERNET_KEY` once:
 
@@ -187,7 +192,7 @@ More detail (in Indonesian):
 
 | Service | Image | Published port | Purpose |
 |---|---|---|---|
-| `app` | built from `Dockerfile` | `8000` | Streamlit UI and agents |
+| `app` | built from `Dockerfile` | `APP_PORT` (host network) | Streamlit UI and agents |
 | `qdrant` | `qdrant/qdrant` | `127.0.0.1:6333` | catalog and vectors |
 | `minio` | `minio/minio` | `9000` (API), `9001` (console) | file storage |
 
@@ -200,8 +205,8 @@ More detail (in Indonesian):
 | `minio_data` | uploaded files |
 | `hf_cache` | downloaded embedding model |
 
-All services share the default Compose network, where the app reaches Qdrant at
-`http://qdrant:6333`.
+The app uses the host network, so `localhost` inside it is the server: Qdrant,
+MinIO and a MySQL on the same server are all reached through `localhost`.
 
 The Qdrant dashboard is only reachable from the server. From your computer, use
 an SSH tunnel and open `http://localhost:6333/dashboard`:
@@ -212,23 +217,18 @@ ssh -L 6333:localhost:6333 user@<server-ip>
 
 ## Operations
 
-Run these in `/opt/generative`. Every `docker compose` command needs
-`--env-file`, so define a shortcut:
-
-```bash
-alias dc='docker compose --env-file config/properties.env'
-```
+Run these in `/opt/generative/data-analytics-chatbot`.
 
 | Task | Command |
 |---|---|
-| Status | `dc ps` |
-| Application log | `tail -f logs/data_analytics.log` |
-| Container output | `dc logs -f app` |
-| Restart after a config change | `dc restart app` |
-| Update after a code change | `dc up -d --build` |
-| Stop | `dc down` |
+| Status | `docker compose ps` |
+| Application log | `tail -f /opt/generative/logs/data_analytics.log` |
+| Container output | `docker compose logs -f app` |
+| Apply a config change | `docker compose up -d --force-recreate` |
+| Update after a code change | `git pull && docker compose up -d` |
+| Stop | `docker compose down` |
 
-> `dc down -v` **deletes** the Qdrant, MinIO and model cache volumes.
+> `docker compose down -v` **deletes** the Qdrant, MinIO and model cache volumes.
 
 **Backup:** keep `config/properties.env` (it holds `FERNET_KEY`),
 `/opt/generative/data`, and the `qdrant_data` and `minio_data` volumes together.
@@ -237,11 +237,12 @@ alias dc='docker compose --env-file config/properties.env'
 
 | Symptom | Cause and fix |
 |---|---|
-| `isi MINIO_ACCESS_KEY` when running compose | add `--env-file config/properties.env` |
+| `no configuration file provided` | run the command inside the cloned folder, on a branch that has `docker-compose.yml` |
+| `Connection refused` from Qdrant or MinIO | check `docker compose ps`, use `localhost` in `properties.env`, and on Docker Desktop enable host networking |
 | "Konfigurasi belum diisi" on the home page | fill the keys listed in the message, then restart |
-| "Tidak dapat membaca katalog sumber" in Chat | Qdrant is unreachable; check `dc ps` and `QDRANT_URL` |
+| "Tidak dapat membaca katalog sumber" in Chat | Qdrant is unreachable; check `docker compose ps` and `QDRANT_URL` |
 | The "Buka" button does not open the file | `MINIO_ENDPOINT` is not reachable from the browser |
-| Cannot connect to MySQL on the same server | inside the container `localhost` is the container itself; use the server IP |
+| Cannot connect to MySQL | use `localhost` for MySQL on the same server, otherwise that machine's IP |
 | Scanned PDF fails with an OCR message | `TESSDATA_PREFIX` must be empty in `properties.env` when using Docker |
 | Message about the model usage limit | the LLM API returned 429; try again later |
 | First upload or question is very slow | the embedding model is being downloaded |
@@ -258,10 +259,12 @@ cp config/properties.env.example config/properties.env
 ```
 
 In `properties.env` use `QDRANT_URL=http://localhost:6333` and
-`MINIO_ENDPOINT=localhost:9000`. Start only the backing services, then the app:
+`MINIO_ENDPOINT=localhost:9000`. Start only the backing services, then the app.
+Compose reads the MinIO account from `/opt/generative/config/properties.env`, so
+that file must exist too, with the same keys.
 
 ```bash
-docker compose --env-file config/properties.env up -d qdrant minio
+docker compose up -d qdrant minio
 python app.py
 ```
 
