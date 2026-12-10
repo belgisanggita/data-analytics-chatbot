@@ -1,22 +1,20 @@
-"""SQL Agent + tool run_sql -> chat §7.2.
+"""SQL Agent (generate-lalu-eksekusi) -> chat §7.2.
 
-Agent menulis SQL lewat tool `run_sql`; setiap query divalidasi (sqlglot) sebelum dieksekusi di MySQL (read-only,
-MAX_EXECUTION_TIME 15 detik). Hasil dibangun APP dari eksekusi terakhir yang berhasil, bukan dari teks LLM.
+LLM menulis SATU query dalam blok ```sql; app memvalidasi (sqlglot) lalu mengeksekusinya di MySQL (read-only,
+MAX_EXECUTION_TIME 15 detik). Error/validasi gagal -> pesan dikirim ke LLM untuk perbaikan (maks. AGENT_MAX_RETRY).
+Hasil dibangun APP dari eksekusi yang berhasil, bukan dari teks LLM.
 """
 from __future__ import annotations
 
 import json
 from typing import Any
 
-from langchain.agents import create_agent
-from langchain_core.tools import tool
-from langgraph.errors import GraphRecursionError
-
 from app.agent.tools.classifier_agent import now_jakarta, today_str
+from app.agent.tools.codegen import generate_and_execute
 from app.index import qdrant_index as qi
 from app.infra import sqlite_infra as sq
 from app.infra.mysql_infra import get_sql_database
-from app.llm.chat_llm import get_tool_llm
+from app.llm.chat_llm import LLMRateLimitError, describe_error
 from app.prompts.sql_prompt import SQL_PROMPT
 from app.utils.logger import get_logger
 from app.utils.profiler import to_jsonable
@@ -24,10 +22,7 @@ from app.utils.sql_validator import SQL_MAX_ROWS, validate_sql
 
 log = get_logger("sql_agent")
 
-AGENT_MAX_RETRY = 2
-SQL_ROWS_TO_LLM = 50
-_MAX_TOOL_CALLS = 6
-_RECURSION_LIMIT = 30
+SQL_ROWS_TO_LLM = 50     # baris yang dikembalikan ke orchestrator
 
 
 # ---- kartu -> teks prompt ----
@@ -63,51 +58,28 @@ def format_sql_card(p: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-# ---- state & tool ----
+# ---- eksekusi ----
 
-class _State:
-    def __init__(self) -> None:
-        self.failures = 0
-        self.calls = 0
-        self.success: dict[str, Any] | None = None
-        self.last_error: str | None = None
-
-
-def _make_run_sql(db: Any, table_names: list[str], database: str | None, state: _State):
-    def _fail(msg: str) -> str:
-        state.failures += 1
-        state.last_error = msg
-        if state.failures > AGENT_MAX_RETRY:
-            return f"GAGAL: {msg}\nBatas percobaan tercapai. Hentikan dan balas 'selesai'."
-        return f"ERROR: {msg}\nPerbaiki query lalu panggil run_sql lagi."
-
-    @tool
-    def run_sql(query: str) -> str:
-        """Jalankan SATU query SELECT MySQL pada tabel yang diizinkan. Mengembalikan kolom dan baris hasil (maks 50 baris)."""
-        state.calls += 1
-        if state.calls > _MAX_TOOL_CALLS or state.failures > AGENT_MAX_RETRY:
-            return "Batas pemanggilan tercapai. Hentikan dan balas 'selesai'."
+def _make_execute(db: Any, table_names: list[str], database: str | None):
+    def execute(query: str) -> tuple[bool, Any]:
         v = validate_sql(query, table_names, database)
         if not v.ok:
             log.info("SQL ditolak validator: %s | %s", v.error, query[:500])
-            return _fail(f"Query ditolak: {v.error}")
+            return False, f"Query ditolak: {v.error}"
         log.info("SQL dijalankan: %s", v.sql)
         try:
             rows = db._execute(v.sql, fetch="all")
         except Exception as e:
             log.warning("SQL gagal dieksekusi: %s", type(e).__name__, exc_info=True)
-            return _fail(f"Eksekusi gagal: {str(e)[:300]}")
+            return False, f"Eksekusi gagal: {str(e)[:300]}"
         rows = list(rows)[:SQL_MAX_ROWS]
         log.info("SQL selesai: %d baris", len(rows))
         columns = list(rows[0].keys()) if rows else []
         matrix = [[to_jsonable(r[c]) for c in columns] for r in rows]
-        state.success = {"sql": v.sql, "columns": columns, "rows": matrix[:SQL_ROWS_TO_LLM],
-                         "row_count": len(rows), "truncated": len(rows) > SQL_ROWS_TO_LLM}
-        text = json.dumps({"columns": columns, "rows": matrix[:SQL_ROWS_TO_LLM], "row_count": len(rows)},
-                          ensure_ascii=False, default=str)
-        return text + ("\n(Hanya 50 baris pertama ditampilkan.)" if len(rows) > SQL_ROWS_TO_LLM else "")
+        return True, {"sql": v.sql, "columns": columns, "rows": matrix[:SQL_ROWS_TO_LLM],
+                      "row_count": len(rows), "truncated": len(rows) > SQL_ROWS_TO_LLM}
 
-    return run_sql
+    return execute
 
 
 # ---- entry point ----
@@ -128,6 +100,9 @@ def run_sql_agent(task: str, tables: list[str], step_id: str, glossary_text: str
     source_name = parsed[0][0]
     table_names = [t for _, t in parsed]
     source = sq.get_source_by_name(source_name)
+    if source_name == "uploads":
+        return _error(step_id, source_name, table_names,
+                      "'uploads.*' adalah dataset file (CSV/Excel), bukan tabel SQL. Gunakan data_agent.")
     if source is None or source.type != "mysql":
         return _error(step_id, source_name, table_names, f"Source '{source_name}' tidak ditemukan.")
 
@@ -143,28 +118,25 @@ def run_sql_agent(task: str, tables: list[str], step_id: str, glossary_text: str
         except Exception as e:
             log.warning("SQL source %s tidak dapat diakses: %s", source_name, type(e).__name__)
             return _error(step_id, source_name, table_names, f"sumber {source_name} tidak dapat diakses")
-        state = _State()
         database = getattr(db._engine.url, "database", None)
-        agent = create_agent(get_tool_llm(), [_make_run_sql(db, table_names, database, state)])
-        messages = SQL_PROMPT.format_messages(
-            dialect="mysql", today=today_str(), tables=", ".join(table_names),
-            cards="\n\n".join(format_sql_card(cards[t]) for t in table_names),
-            glossary=glossary_text or "(tidak ada)", task=task)
+        variables = {"dialect": "mysql", "today": today_str(), "tables": ", ".join(table_names),
+                     "cards": "\n\n".join(format_sql_card(cards[t]) for t in table_names),
+                     "glossary": glossary_text or "(tidak ada)", "task": task}
         try:
-            agent.invoke({"messages": messages}, config={"recursion_limit": _RECURSION_LIMIT})
-        except GraphRecursionError:
-            log.warning("SQL Agent mencapai batas rekursi")
+            _, success, last_error = generate_and_execute(SQL_PROMPT, variables, "sql",
+                                                          _make_execute(db, table_names, database), "sql_agent")
+        except LLMRateLimitError:
+            raise
         except Exception as e:
-            log.warning("SQL Agent gagal: %s", type(e).__name__)
-            if state.success is None:
-                return _error(step_id, source_name, table_names, f"SQL Agent gagal ({type(e).__name__})")
+            log.warning("SQL Agent gagal: %s", describe_error(e))
+            return _error(step_id, source_name, table_names, f"SQL Agent gagal ({type(e).__name__})")
     finally:
         if db is not None:
             db._engine.dispose()
 
-    if state.success is None:
-        return _error(step_id, source_name, table_names, state.last_error or "Tidak ada query yang berhasil dijalankan.")
-    s = state.success
+    if success is None:
+        return _error(step_id, source_name, table_names, last_error or "Tidak ada query yang berhasil dijalankan.")
+    s = success
     result: dict[str, Any] = {
         "step_id": step_id, "type": "sql", "status": "ok" if s["row_count"] > 0 else "empty",
         "source": source_name, "tables": table_names, "sql": s["sql"], "columns": s["columns"], "rows": s["rows"],

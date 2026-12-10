@@ -21,11 +21,14 @@ from app.agent.tools.orchestrator_agent import Inventory, run_orchestrator
 from app.index import qdrant_index as qi
 from app.infra import sqlite_infra as sq
 from app.infra.minio_infra import presigned_get_url
-from app.llm.chat_llm import StructuredOutputError
+from app.llm.chat_llm import RATE_LIMIT_TEXT, LLMRateLimitError, StructuredOutputError
 from app.utils.logger import get_logger
 from app.utils.replies import REPLIES
+from app.utils.token_usage import track_question
 
 log = get_logger("graph")
+
+STREAM_ANSWER = False   # streaming jawaban dimatikan: panggilan streaming ke endpoint NVIDIA kadang menggantung / lambat
 
 PLAN_ERROR_TEXT = "Maaf, terjadi kesalahan saat menyusun rencana. Silakan ulangi pertanyaan Anda."
 SUMMARY_ERROR_TEXT = "Maaf, terjadi kesalahan saat merangkum percakapan. Silakan coba lagi."
@@ -116,6 +119,8 @@ def node_history_summary(state: ChatState, config: RunnableConfig) -> ChatState:
     _emit(config, event="summarizing")
     try:
         text = summarize_history(state["user_message"], state["turns"])
+    except LLMRateLimitError:
+        raise
     except Exception as e:
         log.warning("History Summarizer gagal: %s", type(e).__name__, exc_info=True)
         return {"turn": _turn(state, answer=_answer_dict(SUMMARY_ERROR_TEXT))}
@@ -133,6 +138,8 @@ def node_orchestrate(state: ChatState, config: RunnableConfig) -> ChatState:
     cb = (config.get("configurable") or {}).get("on_event")
     try:
         res = run_orchestrator(topic, today_str(), state["inventory"], history, cb)
+    except LLMRateLimitError:
+        raise                       # run_chat menghentikan alur dan menampilkan pesan batas pemakaian
     except StructuredOutputError:
         log.warning("Orchestrator: plan gagal dibuat (structured output)", exc_info=True)
         return {"topic": topic, "error_text": PLAN_ERROR_TEXT,
@@ -162,13 +169,15 @@ def _raw_evidence(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def node_answer(state: ChatState, config: RunnableConfig) -> ChatState:
     _emit(config, event="answering")
     topic, plan, results = state["topic"], state["plan"], state["results"]
-    answer = write_answer(topic, plan, results, state["loop_status"], today_str())
+    answer = write_answer(topic, plan, results, state["loop_status"], today_str(),
+                          on_text=(lambda t: _emit(config, event="answer_delta", text=t)) if STREAM_ANSWER else None)
     log.info("Answer Agent: %s", "gagal -> raw fallback" if answer is None else f"{len(answer.evidence)} evidence")
     if answer is None:   # Answer Agent gagal -> tampilkan hasil tool apa adanya
         a = _answer_dict(RAW_FALLBACK_TEXT, evidence=_raw_evidence(results), raw_fallback=True)
         return {"turn": _turn(state, topic=topic, plan=plan, tool_results=results, answer=a,
                               answer_summary=RAW_FALLBACK_TEXT)}
-    a = _answer_dict(answer.answer, answer.insights, [e.model_dump() for e in answer.evidence], answer.limitations)
+    a = _answer_dict(answer.answer, answer.insights, [e.model_dump() for e in answer.evidence], answer.limitations,
+                    calculations=[c.model_dump() for c in answer.calculations])
     return {"turn": _turn(state, topic=topic, plan=plan, tool_results=results, answer=a,
                           pending=answer.pending.model_dump() if answer.pending else None,
                           answer_summary=make_answer_summary(answer))}
@@ -198,8 +207,17 @@ def run_chat(user_message: str, turns: list[dict[str, Any]], inventory: Inventor
     """Return `turn` (chat §12). Pemanggil menambahkannya ke `st.session_state["turns"]`."""
     started = time.perf_counter()
     log.info("Chat mulai: %r (riwayat %d turn)", user_message[:200], len(turns))
-    out = _graph().invoke({"user_message": user_message, "turns": turns, "inventory": inventory},
-                          config={"configurable": {"on_event": on_event}})
+    with track_question():
+        try:
+            out = _graph().invoke({"user_message": user_message, "turns": turns, "inventory": inventory},
+                                  config={"configurable": {"on_event": on_event}})
+        except LLMRateLimitError:       # alur dihentikan; Answer Agent tidak dipanggil
+            log.warning("Alur dihentikan: batas pemakaian model (429) setelah retry")
+            log.info("Chat selesai dalam %.1f detik", time.perf_counter() - started)
+            return {"user_message": user_message, "category": None, "greeting_type": None, "connected": False,
+                    "type": None, "reply_key": None, "topic": None, "carry_over": None, "plan": None,
+                    "tool_results": None, "answer": _answer_dict(RATE_LIMIT_TEXT), "pending": None,
+                    "answer_summary": None}
     log.info("Chat selesai dalam %.1f detik", time.perf_counter() - started)
     return out["turn"]
 

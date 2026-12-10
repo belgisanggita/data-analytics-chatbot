@@ -156,7 +156,7 @@ def render_turn(turn: dict[str, Any], key: str) -> None:
         st.markdown(f"_{pending['text']}_")
 
 
-def _progress_writer(status: Any):
+def _progress_writer(status: Any, stream_box: Any):
     ctx = get_script_run_ctx()
 
     def on_event(e: dict[str, Any]) -> None:
@@ -183,6 +183,8 @@ def _progress_writer(status: Any):
             status.write(f"{'⚠' if bad else '✓'} {e['label']}" + (f" ({res.get('status', 'tidak ditemukan')})" if bad else ""))
         elif ev == "answering":
             status.write("⟳ Menyusun jawaban")
+        elif ev == "answer_delta":
+            stream_box.markdown(e["text"] + " ▌")
     return on_event
 
 
@@ -236,14 +238,17 @@ if prompt:
             st.error(INVENTORY_ERROR_TEXT)
             st.stop()
         status = st.status("Memahami pertanyaan...", expanded=True)
+        stream_box = st.empty()
         try:
-            turn = run_chat(prompt, turns, inventory, _progress_writer(status))
+            turn = run_chat(prompt, turns, inventory, _progress_writer(status, stream_box))
         except Exception as e:
             log.warning("Chat gagal: %s", type(e).__name__, exc_info=True)
             status.update(label="Gagal", state="error", expanded=False)
+            stream_box.empty()
             st.error(ERROR_TEXT)
             st.stop()
         status.update(label="Selesai", state="complete", expanded=False)
+        stream_box.empty()      # teks streaming digantikan jawaban final (sudah diverifikasi) oleh render_turn
         turns.append(turn)
         render_turn(turn, f"h{len(turns) - 1}")
 

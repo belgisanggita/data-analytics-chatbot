@@ -6,7 +6,8 @@ from typing import Any
 from langchain_core.output_parsers import StrOutputParser
 
 from app.agent.tools.classifier_agent import usable_turns
-from app.llm.chat_llm import get_chat_llm
+from app.llm.chat_llm import get_chat_llm, rate_limit_guard
+from app.utils.token_usage import track_agent
 from app.prompts.history_summarizer_prompt import HISTORY_SUMMARIZER_PROMPT
 from app.utils.chunker import ntok
 from app.utils.logger import get_logger
@@ -32,5 +33,6 @@ def build_summary_history(turns: list[dict[str, Any]]) -> str:
 
 def summarize_history(user_message: str, turns: list[dict[str, Any]]) -> str:
     """Return teks ringkasan. Gagal -> exception (pemanggil menampilkan pesan error singkat; user dapat mengulang)."""
-    chain = HISTORY_SUMMARIZER_PROMPT | get_chat_llm() | StrOutputParser()
-    return chain.invoke({"history": build_summary_history(turns), "user_message": user_message}).strip()
+    chain = HISTORY_SUMMARIZER_PROMPT | get_chat_llm("low") | StrOutputParser()
+    with track_agent("history_summarizer"), rate_limit_guard():
+        return chain.invoke({"history": build_summary_history(turns), "user_message": user_message}).strip()

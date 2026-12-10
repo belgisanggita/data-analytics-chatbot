@@ -13,7 +13,7 @@ PROPERTIES_PATH = PROJECT_ROOT / "config" / "properties.env"
 
 # Wajib terisi. QDRANT_API_KEY dikecualikan (Qdrant lokal bisa tanpa API key).
 _REQUIRED = (
-    "GROQ_API_KEY", "GROQ_BASE_URL", "GROQ_MODEL",
+    "MODEL_API_KEY", "MODEL_BASE_URL", "MODEL_MODEL",
     "EMBEDDING_MODEL", "EMBEDDING_PASSAGE_PREFIX", "EMBEDDING_QUERY_PREFIX",
     "QDRANT_URL", "QDRANT_COLLECTION",
     "MINIO_ENDPOINT", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY",
@@ -33,9 +33,9 @@ class Settings(BaseModel):
     DEBUG: bool = False
     API_PREFIX: str = "/api/v1"
 
-    GROQ_API_KEY: str
-    GROQ_BASE_URL: str
-    GROQ_MODEL: str
+    MODEL_API_KEY: str
+    MODEL_BASE_URL: str
+    MODEL_MODEL: str
 
     EMBEDDING_MODEL: str
     EMBEDDING_PASSAGE_PREFIX: str
